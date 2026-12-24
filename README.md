@@ -37,5 +37,6 @@ Environment variables, with their defaults:
 ## Requirements
 
 - gfal2-util with `gfal-copy --copy-mode`, and gfal2 2.21 or later for tape over `davs://`
-- a running `oidc-agent` with the account loaded
+- `oidc-agent` with an account that has no encryption password: the scripts start the
+  agent, load the account and renew the token by themselves (otherwise run `oidc-add` first)
 - the storage may require the `storage.stage` token scope for tape recalls

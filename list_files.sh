@@ -32,11 +32,24 @@ SRC_BASE="${SRC_BASE%/}"
 
 nfiles=0 ndirs=0 nerrors=0
 
+# Get a token that is valid for at least 10 minutes. If that fails, load the
+# account in oidc-agent, starting the agent if needed, and try once more.
 refresh_token() {
     [[ -n "$OIDC_ACCOUNT" ]] || return 0
     local token
-    token=$(oidc-token --time=600 "$OIDC_ACCOUNT") && [[ -n "$token" ]] || return 1
+    if ! token=$(oidc-token --time=600 "$OIDC_ACCOUNT" 2>/dev/null) || [[ -z "$token" ]]; then
+        load_account
+        token=$(oidc-token --time=600 "$OIDC_ACCOUNT") && [[ -n "$token" ]] || return 1
+    fi
     export BEARER_TOKEN="$token"
+}
+
+# Works without a prompt only if the account has no encryption password
+load_account() {
+    oidc-add "$OIDC_ACCOUNT" </dev/null >/dev/null 2>&1 && return
+    command -v oidc-agent-service >/dev/null || return
+    eval "$(oidc-agent-service use 2>/dev/null)" >/dev/null
+    oidc-add "$OIDC_ACCOUNT" </dev/null >/dev/null 2>&1
 }
 
 # Long listing of $1 into $listing, with retries

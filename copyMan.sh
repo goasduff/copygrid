@@ -41,11 +41,24 @@ usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; }
 die()   { echo "${RED}ERROR: $*${NC}" >&2; exit 2; }
 say()   { printf '%s %s%s%s\n' "$(date +%H:%M:%S)" "$1" "$2" "$NC"; }
 
+# Get a token that is valid for at least 10 minutes. If that fails, load the
+# account in oidc-agent, starting the agent if needed, and try once more.
 refresh_token() {
     [[ -n "$OIDC_ACCOUNT" ]] || return 0
     local token
-    token=$(oidc-token --time=600 "$OIDC_ACCOUNT") && [[ -n "$token" ]] || return 1
+    if ! token=$(oidc-token --time=600 "$OIDC_ACCOUNT" 2>/dev/null) || [[ -z "$token" ]]; then
+        load_account
+        token=$(oidc-token --time=600 "$OIDC_ACCOUNT") && [[ -n "$token" ]] || return 1
+    fi
     export BEARER_TOKEN="$token"
+}
+
+# Works without a prompt only if the account has no encryption password
+load_account() {
+    oidc-add "$OIDC_ACCOUNT" </dev/null >/dev/null 2>&1 && return
+    command -v oidc-agent-service >/dev/null || return
+    eval "$(oidc-agent-service use 2>/dev/null)" >/dev/null
+    oidc-add "$OIDC_ACCOUNT" </dev/null >/dev/null 2>&1
 }
 
 # Checksum, or size with -S. Prints nothing on failure.
@@ -199,7 +212,7 @@ for cmd in gfal-ls gfal-sum gfal-copy $tape_cmds ${OIDC_ACCOUNT:+oidc-token}; do
 done
 [[ "$(gfal-copy --help 2>&1)" == *--copy-mode* ]] ||
     die "this gfal-copy has no --copy-mode: cannot guarantee third-party copy, please update gfal2-util"
-refresh_token || die "no token from oidc-agent for account '$OIDC_ACCOUNT'"
+refresh_token || die "no token from oidc-agent for account '$OIDC_ACCOUNT', try: oidc-add $OIDC_ACCOUNT"
 
 DONE="$LIST.done"
 REMAINING="$LIST.remaining"
