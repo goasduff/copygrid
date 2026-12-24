@@ -1,0 +1,6 @@
+# file lists and what copyMan.sh writes next to them
+*.txt
+*.txt.*
+# original scripts, kept in the first commit
+old/
+.DS_Store
