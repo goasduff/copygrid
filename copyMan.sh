@@ -19,6 +19,9 @@
 # Files that are only on tape are all requested at the start (gfal-bringonline).
 # Files on disk are copied meanwhile, the others as soon as they are on disk.
 #
+# The source is accessed with your VOMS proxy, the destination with the token of
+# the oidc-agent account. Set SRC_AUTH=token to use the token for both.
+#
 # To resume or retry, run the same command again: files in files.txt.done are
 # skipped. Files still to copy are written to files.txt.remaining.
 
@@ -26,6 +29,7 @@ SRC_BASE="${SRC_BASE:-davs://xfer-archive.cr.cnaf.infn.it:8443/agata}"
 DST_BASE="${DST_BASE:-davs://xfer-archive.cr.cnaf.infn.it:8443/gamma}"
 OIDC_ACCOUNT="${OIDC_ACCOUNT-alain}"   # set to "" to use your own token/proxy
 RETRY_SLEEP="${RETRY_SLEEP:-10}"       # doubled after each failed attempt
+SRC_AUTH="${SRC_AUTH:-proxy}"          # proxy or token
 POLL="${POLL:-300}"                    # seconds between two tape checks
 PIN="${PIN:-172800}"                   # seconds to keep recalled files on disk
 JOBS=4 TRIES=3 TIMEOUT=7200 CHECK=adler32 RECHECK=0 DRYRUN=0
@@ -50,7 +54,7 @@ refresh_token() {
         load_account
         token=$(oidc-token --time=600 "$OIDC_ACCOUNT") && [[ -n "$token" ]] || return 1
     fi
-    export BEARER_TOKEN="$token"
+    TOKEN="$token"
 }
 
 # Works without a prompt only if the account has no encryption password
@@ -61,12 +65,33 @@ load_account() {
     oidc-add "$OIDC_ACCOUNT" </dev/null >/dev/null 2>&1
 }
 
-# Checksum, or size with -S. Prints nothing on failure.
+# Run a gfal command with the credentials of the source or of the destination
+on_src() {
+    if [[ "$SRC_AUTH" == token ]]; then BEARER_TOKEN="$TOKEN" "$@"; else "$@"; fi
+}
+on_dst() {
+    if [[ -n "$TOKEN" ]]; then BEARER_TOKEN="$TOKEN" "$@"; else "$@"; fi
+}
+
+# Is the VOMS proxy still valid? voms-proxy-info gives the seconds left for the
+# proxy and for its VO attributes, which often expire first.
+proxy_ok() {
+    [[ "$SRC_AUTH" == proxy ]] && command -v voms-proxy-info >/dev/null || return 0
+    local left ac
+    left=$(voms-proxy-info -timeleft 2>/dev/null | tail -n 1)
+    ac=$(voms-proxy-info -actimeleft 2>/dev/null | tail -n 1)
+    [[ "$left" =~ ^[0-9]+$ ]] || left=0
+    [[ "$ac" =~ ^[0-9]+$ ]] && (( ac < left )) && left=$ac
+    PROXY_LEFT=$left
+    (( left > 60 ))
+}
+
+# Checksum, or size with -S. $1 is on_src or on_dst. Prints nothing on failure.
 fingerprint() {
     if [[ "$CHECK" == size ]]; then
-        gfal-ls -l "$1" 2>/dev/null | awk 'NR == 1 { print $5 }'
+        "$1" gfal-ls -l "$2" 2>/dev/null | awk 'NR == 1 { print $5 }'
     else
-        gfal-sum -t "${SUM_TIMEOUT:-1800}" "$1" ADLER32 2>/dev/null |
+        "$1" gfal-sum -t "${SUM_TIMEOUT:-1800}" "$2" ADLER32 2>/dev/null |
             awk 'NF > 1 { s = tolower($NF); sub(/^0+/, "", s); print s "." }'
     fi
 }
@@ -75,13 +100,17 @@ fingerprint() {
 copy_one() {
     local src="${1%%$'\t'*}" dst="${1#*$'\t'}"
     local rel="${dst#"$DST_BASE"/}" pause=$RETRY_SLEEP
-    local try mode force src_id dst_id out opts
+    local try mode force src_id dst_id out src_token
     trap 'exit 130' INT TERM
 
     for (( try = 1; try <= TRIES; try++ )); do
         if (( try > 1 )); then
             sleep "$pause"
             pause=$((pause * 2))
+        fi
+        if ! proxy_ok; then
+            say "$RED" "VOMS proxy expired: $rel"
+            return 1
         fi
         if ! refresh_token; then
             say "$YELLOW" "no token from oidc-agent ($try/$TRIES): $rel"
@@ -92,13 +121,13 @@ copy_one() {
         # Checked at each attempt: a copy can finish although gfal reported an
         # error (timeout, token expired before the final check).
         force=""
-        if gfal-ls "$dst" >/dev/null 2>&1; then
-            src_id=$(fingerprint "$src")
+        if on_dst gfal-ls "$dst" >/dev/null 2>&1; then
+            src_id=$(fingerprint on_src "$src")
             if [[ -z "$src_id" ]]; then
                 say "$YELLOW" "cannot check the source, destination left as is ($try/$TRIES): $rel"
                 continue
             fi
-            dst_id=$(fingerprint "$dst")
+            dst_id=$(fingerprint on_dst "$dst")
             if [[ "$src_id" == "$dst_id" ]]; then
                 printf '%s\n' "$1" >> "$DONE"
                 say "$GREEN" "already there: $rel"
@@ -107,15 +136,15 @@ copy_one() {
             force=1
         fi
 
-        # Pull first, then push, in turn. An explicit --copy-mode turns off the
-        # gfal2 fallback to "streamed", which would pass through this machine.
-        if (( try % 2 )); then mode=pull; else mode=push; fi
-        opts=(-p --copy-mode "$mode" -T "$TIMEOUT" -t $((TIMEOUT + 60)))
-        [[ -n "$force" ]] && opts+=(-f)
-        [[ "$CHECK" == size ]] || opts+=(-K ADLER32)
+        # Push first: the source is then contacted with the proxy, and gets the
+        # token to write to the destination. Pull at every second attempt.
+        if (( try % 2 )); then mode=push; else mode=pull; fi
+        src_token=""
+        [[ "$SRC_AUTH" == token ]] && src_token="$TOKEN"
 
         say "" "copying (${mode}${force:+, overwrite}, $try/$TRIES): $rel"
-        if out=$(gfal-copy "${opts[@]}" "$src" "$dst" 2>&1); then
+        if out=$(SRC_TOKEN="$src_token" DST_TOKEN="$TOKEN" FORCE="$force" \
+                "$PYTHON" "$(dirname "$0")/gfal_tpc.py" "$mode" "$src" "$dst" 2>&1 </dev/null); then
             printf '%s\n' "$1" >> "$DONE"
             say "$GREEN" "copied: $rel"
             return 0
@@ -138,21 +167,25 @@ tape_status() {
     trap 'exit 130' INT TERM
     for (( try = 1; try <= 2; try++ )); do
         refresh_token || continue
-        out=$(gfal-xattr "$src" user.status 2>&1) || continue
+        out=$(on_src gfal-xattr "$src" user.status 2>&1) || continue
         case "$out" in
             *ONLINE*)   status=DISK; out="" ;;
             *NEARLINE*) status=TAPE; out="" ;;
         esac
         break
     done
-    if [[ $status == TAPE && -n "$SKIP_COPIED" ]] && gfal-ls "$dst" >/dev/null 2>&1; then
+    if [[ $status == TAPE && -n "$SKIP_COPIED" ]] && on_dst gfal-ls "$dst" >/dev/null 2>&1; then
         SUM_TIMEOUT=300
-        id=$(fingerprint "$src")
-        [[ -n "$id" && "$id" == "$(fingerprint "$dst")" ]] && status=DONE
+        id=$(fingerprint on_src "$src")
+        [[ -n "$id" && "$id" == "$(fingerprint on_dst "$dst")" ]] && status=DONE
     fi
     out=$(tail -n 1 <<< "$out" | tr '\t' ' ')
     printf '%s\t%s\t%s\n' "$status" "$1" "${out:0:300}"
 }
+
+# gfal2 would use BEARER_TOKEN for both sides: keep it for the destination only
+[[ -z "$BEARER_TOKEN" ]] || TOKEN="$BEARER_TOKEN"
+unset BEARER_TOKEN BEARER_TOKEN_FILE
 
 # Internal: called by xargs below
 case "$1" in
@@ -207,11 +240,19 @@ if (( DRYRUN )); then
 fi
 
 (( TAPE || TAPE_ONLY )) && tape_cmds="gfal-xattr gfal-bringonline"
-for cmd in gfal-ls gfal-sum gfal-copy $tape_cmds ${OIDC_ACCOUNT:+oidc-token}; do
+for cmd in gfal-ls gfal-sum $tape_cmds ${OIDC_ACCOUNT:+oidc-token}; do
     command -v "$cmd" >/dev/null || die "$cmd not found"
 done
-[[ "$(gfal-copy --help 2>&1)" == *--copy-mode* ]] ||
-    die "this gfal-copy has no --copy-mode: cannot guarantee third-party copy, please update gfal2-util"
+[[ "$SRC_AUTH" == proxy || "$SRC_AUTH" == token ]] || die "SRC_AUTH must be proxy or token"
+
+# the Python that gfal-ls uses is the one that has the gfal2 module
+for PYTHON in $(head -n 1 "$(command -v gfal-ls)" | sed -n 's/^#!//p') python3 ""; do
+    [[ "$PYTHON" == *python* ]] && "$PYTHON" -c 'import gfal2' 2>/dev/null && break
+done
+[[ -n "$PYTHON" ]] || die "no Python with the gfal2 module (python3-gfal2)"
+
+proxy_ok || die "no valid VOMS proxy: run voms-proxy-init first"
+[[ -z "$PROXY_LEFT" ]] || echo "VOMS proxy valid for $((PROXY_LEFT / 3600)) h $((PROXY_LEFT % 3600 / 60)) min"
 refresh_token || die "no token from oidc-agent for account '$OIDC_ACCOUNT', try: oidc-add $OIDC_ACCOUNT"
 
 DONE="$LIST.done"
@@ -237,7 +278,7 @@ request_recall() {
     split -l 500 "$1" "$WORK/part."
     for part in "$WORK"/part.*; do
         cut -f 1 "$part" > "$WORK/surls"
-        if ! refresh_token || ! out=$(gfal-bringonline --pin-lifetime "$PIN" \
+        if ! refresh_token || ! out=$(on_src gfal-bringonline --pin-lifetime "$PIN" \
                 --desired-request-time $((TAPE_WAIT * 3600)) --from-file "$WORK/surls" 2>&1); then
             say "$RED" "recall request refused: $(tail -n 1 <<< "$out")"
             continue
@@ -296,7 +337,8 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/copyMan.XXXXXX") || die "cannot create a tempo
 if (( TAPE_ONLY )); then trap 'rm -rf "$WORK"' EXIT; else trap finish EXIT; fi
 trap 'exit 130' INT TERM
 
-export SRC_BASE DST_BASE OIDC_ACCOUNT RETRY_SLEEP TRIES TIMEOUT CHECK DONE
+export SRC_BASE DST_BASE OIDC_ACCOUNT RETRY_SLEEP TRIES TIMEOUT CHECK DONE \
+    SRC_AUTH TOKEN PYTHON
 
 todo > "$WORK/todo"
 if (( ! TAPE && ! TAPE_ONLY )); then

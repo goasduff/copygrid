@@ -4,3 +4,4 @@
 # original scripts, kept in the first commit
 old/
 .DS_Store
+__pycache__/
